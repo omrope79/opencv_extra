@@ -4454,6 +4454,70 @@ def generate_multi_head_attention_models():
 
 generate_multi_head_attention_models()
 
+# com.microsoft RotaryEmbedding: inputs are (input, position_ids, cos_cache, sin_cache), a 3D input
+# may leave num_heads at 0 (head size = 2 * cache width) and position_ids may be one start position.
+# The numpy reference matches onnxruntime 1.30.
+def generate_rotary_embedding_ms_models():
+    def ref(x4, cos, sin, pos, interleaved, rdim):
+        # x4: (B, S, N, H), pos: (B, S)
+        half = rdim // 2
+        c = cos[pos][:, :, None, :half]
+        s = sin[pos][:, :, None, :half]
+        out = x4.copy()
+        xr = x4[..., :rdim]
+        if interleaved:
+            x1, x2 = xr[..., 0::2], xr[..., 1::2]
+            out[..., 0:rdim:2] = x1 * c - x2 * s
+            out[..., 1:rdim:2] = x1 * s + x2 * c
+        else:
+            x1, x2 = xr[..., :half], xr[..., half:]
+            out[..., :half] = x1 * c - x2 * s
+            out[..., half:rdim] = x1 * s + x2 * c
+        return out
+
+    def build(name, is_4d, interleaved, num_heads_attr, rdim_attr, start_pos, seed):
+        B, S, N, H, M = 2, 3, 4, 8, 16
+        rdim = rdim_attr if rdim_attr > 0 else H
+        rng = np.random.RandomState(seed)
+        x4 = rng.randn(B, S, N, H).astype(np.float32)
+        cos = rng.randn(M, rdim // 2).astype(np.float32)
+        sin = rng.randn(M, rdim // 2).astype(np.float32)
+        if start_pos is None:
+            pos = rng.randint(0, M, size=(B, S)).astype(np.int64)
+            pos_full = pos
+        else:
+            pos = np.array([start_pos], dtype=np.int64)
+            pos_full = np.tile(np.arange(start_pos, start_pos + S, dtype=np.int64), (B, 1))
+        y4 = ref(x4, cos, sin, pos_full, interleaved, rdim)
+        if is_4d:
+            x, y = x4.transpose(0, 2, 1, 3).copy(), y4.transpose(0, 2, 1, 3).copy()
+        else:
+            x, y = x4.reshape(B, S, N * H), y4.reshape(B, S, N * H)
+
+        node = helper.make_node("RotaryEmbedding", ["x", "position_ids", "cos_cache", "sin_cache"], ["y"],
+                                domain="com.microsoft", interleaved=int(interleaved),
+                                num_heads=num_heads_attr, rotary_embedding_dim=rdim_attr)
+        graph = helper.make_graph([node], name, [
+            helper.make_tensor_value_info("x", TensorProto.FLOAT, list(x.shape)),
+            helper.make_tensor_value_info("position_ids", TensorProto.INT64, list(pos.shape)),
+            helper.make_tensor_value_info("cos_cache", TensorProto.FLOAT, list(cos.shape)),
+            helper.make_tensor_value_info("sin_cache", TensorProto.FLOAT, list(sin.shape)),
+        ], [helper.make_tensor_value_info("y", TensorProto.FLOAT, list(y.shape))])
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17),
+                                                        helper.make_opsetid("com.microsoft", 1)])
+        onnx.save(model, "models/" + name + ".onnx")
+        for i, arr in enumerate([x, pos, cos, sin]):
+            np.save("data/input_%s_%d.npy" % (name, i), arr)
+        np.save("data/output_%s.npy" % name, y)
+        print("wrote", name)
+
+    # SmolVLM-style: 3D input, num_heads=0, per-token positions
+    build("rotary_embedding_ms_3d_infer_heads", False, False, 0, 0, None, seed=20)
+    build("rotary_embedding_ms_4d_interleaved", True, True, 0, 0, None, seed=21)
+    build("rotary_embedding_ms_start_position_rotary_dim", False, False, 4, 4, 5, seed=22)
+
+generate_rotary_embedding_ms_models()
+
 # com.microsoft Attention with the spec's int32 [B, S] 0/1 mask_index (graph input and constant),
 # without a bias or with empty optional inputs, and decomposed attention written as
 # Add(mask, scores), which OpenCV fuses into one Attention layer. onnxruntime gives the references.
@@ -5171,3 +5235,84 @@ def generate_fusion_edge_cases():
        rand(2, 6), [2, 6])
 
 generate_fusion_edge_cases()
+
+# Pow with an int64 base and a float exponent keeps the base type and truncates toward zero
+# (onnxruntime); Florence-2 computes sqrt(num_patches) this way to build a Reshape shape.
+def generate_pow_int_base_float_exp_model():
+    name = "pow_int_base_float_exp"
+    x = np.array([576, 2, 10, 7, 3, 1000], dtype=np.int64)
+    y = np.array([0.5, 0.6, 0.5, 2.0, -1.0, 0.333], dtype=np.float32)
+    z = np.trunc(np.power(x.astype(np.float64), y.astype(np.float64))).astype(np.float32)
+    nodes = [helper.make_node("Pow", ["x", "y"], ["p"]),
+             helper.make_node("Cast", ["p"], ["z"], to=TensorProto.FLOAT)]
+    graph = helper.make_graph(nodes, name,
+                              [helper.make_tensor_value_info("x", TensorProto.INT64, [6]),
+                               helper.make_tensor_value_info("y", TensorProto.FLOAT, [6])],
+                              [helper.make_tensor_value_info("z", TensorProto.FLOAT, [6])])
+    onnx.save(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 15)]), "models/" + name + ".onnx")
+    np.save("data/input_%s_0.npy" % name, x)
+    np.save("data/input_%s_1.npy" % name, y)
+    np.save("data/output_%s.npy" % name, z)
+    print("wrote", name, z)
+
+    # The same with a single constant exponent, as in Florence-2. x = r^2, so x^1.5 = r^3 exactly;
+    # an exp(y*log(x)) evaluation can land one ulp below r^3, which truncation turns into r^3 - 1.
+    name = "pow_int_base_scalar_exp"
+    r = np.arange(2, 66, dtype=np.int64)
+    x = r * r
+    z = np.trunc(np.power(x.astype(np.float64), 1.5)).astype(np.float32)
+    assert np.array_equal(z, (r ** 3).astype(np.float32))
+    nodes = [helper.make_node("Pow", ["x", "y"], ["p"]),
+             helper.make_node("Cast", ["p"], ["z"], to=TensorProto.FLOAT)]
+    graph = helper.make_graph(nodes, name,
+                              [helper.make_tensor_value_info("x", TensorProto.INT64, [len(x)])],
+                              [helper.make_tensor_value_info("z", TensorProto.FLOAT, [len(x)])],
+                              [helper.make_tensor("y", TensorProto.FLOAT, [], [1.5])])
+    onnx.save(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 15)]), "models/" + name + ".onnx")
+    np.save("data/input_%s.npy" % name, x)
+    np.save("data/output_%s.npy" % name, z)
+    print("wrote", name, z)
+
+generate_pow_int_base_float_exp_model()
+
+# An initializer name defined twice (invalid ONNX, seen in Qwen3-VL exports): onnxruntime warns and
+# uses the last definition.
+def generate_duplicate_initializer_model():
+    name = "duplicate_initializer"
+    x = np.arange(6, dtype=np.float32).reshape(2, 3)
+    w_first = np.full((3,), 1.0, dtype=np.float32)
+    w_last = np.array([10.0, 20.0, 30.0], dtype=np.float32)
+    graph = helper.make_graph([helper.make_node("Add", ["x", "w"], ["y"])], name,
+                              [helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 3])],
+                              [helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, 3])],
+                              initializer=[numpy_helper.from_array(w_first, "w"),
+                                           numpy_helper.from_array(w_last, "w")])
+    onnx.save(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)]), "models/" + name + ".onnx")
+    np.save("data/input_%s.npy" % name, x)
+    np.save("data/output_%s.npy" % name, x + w_last)
+    print("wrote", name)
+
+    # An erf GELU whose divisor is defined twice: first sqrt(2), which would make it a GELU, then 1.
+    # The graph simplifier reads that value to decide on fusion, so it must see the last definition
+    # too, or the import would fuse a GELU that onnxruntime does not compute.
+    name = "duplicate_initializer_gelu"
+    x = np.linspace(-3, 3, 16, dtype=np.float32).reshape(2, 8)
+    def c(nm, v):
+        return numpy_helper.from_array(np.array(v, dtype=np.float32), nm)
+    nodes = [helper.make_node("Div", ["x", "d"], ["xd"]),
+             helper.make_node("Erf", ["xd"], ["e"]),
+             helper.make_node("Add", ["e", "one"], ["e1"]),
+             helper.make_node("Mul", ["x", "e1"], ["m"]),
+             helper.make_node("Mul", ["m", "half"], ["y"])]
+    graph = helper.make_graph(nodes, name,
+                              [helper.make_tensor_value_info("x", TensorProto.FLOAT, [2, 8])],
+                              [helper.make_tensor_value_info("y", TensorProto.FLOAT, [2, 8])],
+                              initializer=[c("d", np.sqrt(2.0)), c("one", 1.0), c("half", 0.5), c("d", 1.0)])
+    onnx.save(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)]), "models/" + name + ".onnx")
+    import math
+    erf = np.vectorize(math.erf)
+    np.save("data/input_%s.npy" % name, x)
+    np.save("data/output_%s.npy" % name, (0.5 * x * (1 + erf(x.astype(np.float64)))).astype(np.float32))
+    print("wrote", name)
+
+generate_duplicate_initializer_model()

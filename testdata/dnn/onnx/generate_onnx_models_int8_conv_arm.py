@@ -95,3 +95,8 @@ for name, zp, dtype in [("u8", 128, np.uint8), ("s8", -3, np.int8)]:
     x.flat[::4] = (np.round(x.flat[::4] / scale) + 0.5) * scale    # ties
     x.flat[1] = 1e4; x.flat[2] = -1e4                                # saturation
     save_ref("quantize_linear_tails_" + name, path, x)
+
+# One input and one output channel with float input: the conv counts as depthwise and also takes the
+# window-packed path, which the depthwise kernel must leave alone.
+shp = [1, 1, 33, 29]
+quantized("quantized_dw_conv_c1_k3s2", conv_model(1, 1, 3, 2, 1, shape=shp), shp)

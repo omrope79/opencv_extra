@@ -30,18 +30,23 @@ def t(name, a):
     return nh.from_array(np.asarray(a, np.float32), name)
 
 
-# Convs of 16, 24 and 40 output channels with reductions of 36 to 216, with a fused ReLU and Sigmoid.
+# Convs of 16, 24 and 40 output channels with reductions of 36 to 216, with a fused ReLU and Sigmoid, then
+# one of 8 output channels, below the bound, which stays on the NCHWc path. Its weights come from a separate
+# generator so the models after this one keep their data.
 w1 = rng.standard_normal([16, 4, 3, 3]) * 0.3
 w2 = rng.standard_normal([24, 16, 3, 3]) * 0.1
 w3 = rng.standard_normal([40, 24, 1, 1]) * 0.2
+rng4 = np.random.default_rng(130)
+w4 = rng4.standard_normal([8, 40, 3, 3]) * 0.1
 nodes = [h.make_node("Conv", ["x", "w1", "b1"], ["c1"], kernel_shape=[3, 3], pads=[1, 1, 1, 1]),
          h.make_node("Relu", ["c1"], ["r1"]),
          h.make_node("Conv", ["r1", "w2", "b2"], ["c2"], kernel_shape=[3, 3], strides=[2, 2], pads=[1, 1, 1, 1]),
          h.make_node("Conv", ["c2", "w3", "b3"], ["c3"], kernel_shape=[1, 1]),
-         h.make_node("Sigmoid", ["c3"], ["y"])]
+         h.make_node("Sigmoid", ["c3"], ["s3"]),
+         h.make_node("Conv", ["s3", "w4", "b4"], ["y"], kernel_shape=[3, 3], pads=[1, 1, 1, 1])]
 save("conv_gemm_rule", nodes, rng.uniform(-1, 1, [1, 4, 19, 17]).astype(np.float32),
      [t("w1", w1), t("b1", rng.standard_normal(16) * 0.1), t("w2", w2), t("b2", rng.standard_normal(24) * 0.1),
-      t("w3", w3), t("b3", rng.standard_normal(40) * 0.1)])
+      t("w3", w3), t("b3", rng.standard_normal(40) * 0.1), t("w4", w4), t("b4", rng4.standard_normal(8) * 0.1)])
 
 # Grouped ConvTranspose: 2 groups, stride 2, output padding 1, bias.
 save("convtranspose_groups_stride2",

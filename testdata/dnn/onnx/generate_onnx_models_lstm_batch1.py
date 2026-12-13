@@ -1,6 +1,7 @@
 # Batch-1 LSTM test models: a small hidden size with initial states, a bidirectional LSTM whose hidden size
-# is not a multiple of 16, and a hidden size of 720, where each step is large enough to be split across
-# threads. References from ONNX Runtime.  Usage: python generate_onnx_models_lstm_batch1.py   (from testdata/dnn/onnx)
+# is not a multiple of 16, and a hidden size of 730, where each step is large enough to be split across
+# threads (4*H*H >= 2^20) and the last 16-row panel is partial. References from ONNX Runtime.
+# Usage: python generate_onnx_models_lstm_batch1.py   (from testdata/dnn/onnx)
 import os
 import numpy as np
 import onnx
@@ -38,4 +39,4 @@ def lstm(name, seq, inp, hidden, bidirectional=False, init_states=False):
 
 lstm("lstm_batch1_hidden20", 7, 12, 20, init_states=True)
 lstm("lstm_batch1_bidirectional_hidden36", 6, 10, 36, bidirectional=True)
-lstm("lstm_batch1_hidden720", 4, 16, 720)
+lstm("lstm_batch1_hidden730", 4, 16, 730)
